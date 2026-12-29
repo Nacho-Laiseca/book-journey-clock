@@ -1,0 +1,45 @@
+name: Private app clock
+
+on:
+  schedule:
+    - cron: '2-57/5 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: private-app-clock
+  cancel-in-progress: false
+
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      APP_ORIGIN: ${{ secrets.APP_ORIGIN }}
+      SITES_SERVICE_TOKEN: ${{ secrets.SITES_SERVICE_TOKEN }}
+      APP_WAKE_KEY: ${{ secrets.APP_WAKE_KEY }}
+    steps:
+      - name: Advance existing work
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          const {APP_ORIGIN,SITES_SERVICE_TOKEN,APP_WAKE_KEY}=process.env;
+          if(!APP_ORIGIN||!SITES_SERVICE_TOKEN||!APP_WAKE_KEY)throw Error('Clock configuration missing.');
+          const origin=new URL(APP_ORIGIN);
+          if(origin.protocol!=='https:'||!origin.hostname.endsWith('.chatgpt.site')||origin.username||origin.password||origin.port||origin.pathname!=='/'||origin.search||origin.hash)throw Error('Clock destination invalid.');
+          const until=Date.now()+210000;
+          for(let step=0;step<12&&Date.now()<until;step++){
+            let response;
+            try{response=await fetch(new URL('/api/native-wake',origin),{
+              method:'POST',redirect:'error',signal:AbortSignal.timeout(50000),
+              headers:{'OAI-Sites-Authorization':'Bearer '+SITES_SERVICE_TOKEN,'X-Book-Jobs-Token':APP_WAKE_KEY}
+            });}catch{throw Error('The private app could not be reached. Existing work remains saved.');}
+            if(!response.ok)throw Error('The private app declined the clock ('+response.status+').');
+            let result;try{result=await response.json();}catch{throw Error('Clock response invalid.');}
+            if(!Number.isSafeInteger(result.pending)||result.pending<0||typeof result.worked!=='boolean')throw Error('Clock response invalid.');
+            if(result.pending===0){console.log('Queue idle.');break;}
+            console.log('Existing work advanced; another check is pending.');
+            await new Promise(resolve=>setTimeout(resolve,10000));
+          }
+          JS
