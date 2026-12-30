@@ -7,6 +7,20 @@ name: Private app clock
   schedule:
     - cron: '*/5 * * * *'
   workflow_dispatch:
+    inputs:
+      continuation:
+        type: string
+        default: '0'
+      failures:
+        type: string
+        default: '0'
+      origin:
+        type: choice
+        default: manual
+        options: [manual, sites, continuation]
+      diagnostic:
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -18,6 +32,8 @@ jobs:
   wake:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: write
     env:
       APP_ORIGIN: ${{ secrets.APP_ORIGIN }}
       SITES_SERVICE_TOKEN: ${{ secrets.SITES_SERVICE_TOKEN }}
@@ -25,24 +41,46 @@ jobs:
     steps:
       - name: Advance existing work
         shell: bash
+        env:
+          CLOCK_TOKEN: ${{ github.token }}
+          CLOCK_BATCH: ${{ inputs.continuation || '0' }}
+          CLOCK_FAILURES: ${{ inputs.failures || '0' }}
+          CLOCK_DIAGNOSTIC: ${{ inputs.diagnostic && 'true' || 'false' }}
         run: |
           node --input-type=module <<'JS'
-          const {APP_ORIGIN,SITES_SERVICE_TOKEN,APP_WAKE_KEY}=process.env;
+          const {APP_ORIGIN,SITES_SERVICE_TOKEN,APP_WAKE_KEY,CLOCK_TOKEN,CLOCK_BATCH,CLOCK_FAILURES,CLOCK_DIAGNOSTIC,GITHUB_REPOSITORY}=process.env;
           if(!APP_ORIGIN||!SITES_SERVICE_TOKEN||!APP_WAKE_KEY)throw Error('Clock configuration missing.');
-          const origin=new URL(APP_ORIGIN);
+          const origin=new URL(APP_ORIGIN),batch=Number(CLOCK_BATCH),failures=Number(CLOCK_FAILURES);
           if(origin.protocol!=='https:'||!origin.hostname.endsWith('.chatgpt.site')||origin.username||origin.password||origin.port||origin.pathname!=='/'||origin.search||origin.hash)throw Error('Clock destination invalid.');
+          if(!/^\d{1,2}$/.test(CLOCK_BATCH)||batch>20||!/^\d$/.test(CLOCK_FAILURES)||failures>3||!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(GITHUB_REPOSITORY))throw Error('Clock batch invalid.');
           const until=Date.now()+210000;
+          let pending=1,transient=false,permanent=false;
           for(let step=0;step<12&&Date.now()<until;step++){
             let response;
             try{response=await fetch(new URL('/api/native-wake',origin),{
               method:'POST',redirect:'error',signal:AbortSignal.timeout(50000),
               headers:{'OAI-Sites-Authorization':'Bearer '+SITES_SERVICE_TOKEN,'X-Book-Jobs-Token':APP_WAKE_KEY}
-            });}catch{throw Error('The private app could not be reached. Existing work remains saved.');}
-            if(!response.ok)throw Error('The private app declined the clock ('+response.status+').');
-            let result;try{result=await response.json();}catch{throw Error('Clock response invalid.');}
-            if(!Number.isSafeInteger(result.pending)||result.pending<0||typeof result.worked!=='boolean')throw Error('Clock response invalid.');
-            if(result.pending===0){console.log('Queue idle.');break;}
+            });}catch{transient=true;break;}
+            if(!response.ok){transient=response.status>=500||response.status===429;permanent=!transient;break;}
+            let result;try{result=await response.json();}catch{permanent=true;break;}
+            if(!Number.isSafeInteger(result.pending)||result.pending<0||typeof result.worked!=='boolean'){permanent=true;break;}
+            pending=result.pending;
+            if(pending===0){console.log('Queue idle.');break;}
             console.log('Existing work advanced; another check is pending.');
             await new Promise(resolve=>setTimeout(resolve,10000));
+          }
+          if(permanent)throw Error('Clock authorization or response needs review. Existing work remains saved.');
+          // An owner-requested diagnostic checks exactly one handoff on an idle
+          // queue. The next batch clears the flag; it never creates app work.
+          if(pending>0||CLOCK_DIAGNOSTIC==='true'&&batch===0){
+            if(batch>=20||transient&&failures>=3)throw Error('Clock retry bound reached. Existing work remains saved.');
+            if(transient)await new Promise(resolve=>setTimeout(resolve,10000));
+            const response=await fetch('https://api.github.com/repos/'+GITHUB_REPOSITORY+'/actions/workflows/wake.yml/dispatches',{
+              method:'POST',redirect:'error',signal:AbortSignal.timeout(10000),
+              headers:{Authorization:'Bearer '+CLOCK_TOKEN,Accept:'application/vnd.github+json','Content-Type':'application/json','X-GitHub-Api-Version':'2026-03-10'},
+              body:JSON.stringify({ref:'main',inputs:{continuation:String(batch+1),failures:String(transient?failures+1:0),origin:'continuation',diagnostic:false}})
+            });
+            if(response.status!==200&&response.status!==204)throw Error('Clock continuation was not accepted. Existing work remains saved.');
+            console.log('Pending work handed to the next bounded batch.');
           }
           JS
